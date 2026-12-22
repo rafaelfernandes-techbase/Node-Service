@@ -1,15 +1,119 @@
 const { Router } = require('express');
 const { getUsersForDevice, fetchUsersWithPhone, getCallQueueUserIds, sendTbNotification } = require('../helpers/thingsboard');
 const { dispatchSms, resolveStatusTargets, dispatchCall, addPiqueteTargets } = require('../helpers/sms');
-const { SENSORES_CRITICOS } = require('../config');
+const { isHeld, hold, release } = require('../helpers/alarmHold');
+const { SENSORES_CRITICOS, SENSORES_COM_ESPERA, ESPERA_ALARME_MS } = require('../config');
 const { logCall } = require('../helpers/logger');
 
 const router = Router();
+
+// Envia SMS, notificação in-app e, nos sensores críticos, a chamada.
+async function notifyAlarm({ deviceId, query, type, targets, userIds }) {
+    const unidadeName = query.unidadeName || '';
+    const variavelName = query.variavelName || '';
+    const alarmTipo = query.alarmTipo || '';
+    const valorAlarm = query.valorAlarm || '';
+    const valorAlarmVariavel = query.valorAlarmVariavel || '';
+    const unidadeVariavel = query.unidadeVariavel || '';
+    const decimalsVariavel = query.decimalsVariavel || 2;
+    const variavel = query.variavel || '';
+
+    let indicacaoValor = '';
+    if (alarmTipo !== 'boolean') {
+        const num = Number(valorAlarmVariavel);
+        indicacaoValor = !isNaN(num)
+            ? `= ${num.toFixed(decimalsVariavel)} ${unidadeVariavel} `
+            : `= ${valorAlarmVariavel} ${unidadeVariavel} `;
+    }
+
+    let message = `Mensagem automática para o device ${deviceId}`;
+    switch (type) {
+        case 'created':
+            message = `${unidadeName}: Alarme Acionado - ${variavelName} ${indicacaoValor}(${valorAlarm})`;
+            break;
+        case 'updated':
+            message = `Alarme Atualizado: ${variavelName} na unidade ${unidadeName}.`;
+            break;
+        case 'cleared':
+            message = `${unidadeName}: Alarme Corrigido - ${variavelName} ${indicacaoValor}`;
+            break;
+    }
+
+    const alarme = await addPiqueteTargets(targets, userIds);
+    const results = await dispatchSms(alarme.targets, message);
+
+    const tbSubject = type === 'created' ? 'Alarme Acionado'
+        : type === 'updated' ? 'Alarme Atualizado'
+        : 'Alarme Corrigido';
+    try {
+        await sendTbNotification(alarme.userIds, tbSubject, message);
+    } catch (e) {
+        console.error('Erro ao enviar notificação TB:', e.response?.data || e.message);
+    }
+
+    if (SENSORES_CRITICOS.includes(variavel) && type === 'created') {
+        // Get users to Call from call queue asset
+        const callQueueUserIds = await getCallQueueUserIds();
+        const callQueueUsers = await fetchUsersWithPhone(callQueueUserIds);
+        const callTargets = callQueueUsers.filter(u => u.phone);
+        
+        const phonesToCall = callTargets.map(u => u.phone);
+        if (phonesToCall.length) {
+            const callMessage = `Alarme Crítico: ${variavelName} na unidade ${unidadeName}.`;
+            await dispatchCall(phonesToCall, callMessage, 'loop');
+            logCall({ phone: phonesToCall.join(', '), message: callMessage })
+        }
+    }
+
+    return { results, piquete: alarme.piquete };
+}
+
+// Fim da espera: o alarme continua ativo. Os destinatários são obtidos agora, para
+// refletirem o piquete em vigor. O pedido HTTP já terminou, por isso os erros ficam só no log.
+async function notifyHeldAlarm(deviceId, query) {
+    try {
+        const userIds = await getUsersForDevice(deviceId);
+        const targets = (await fetchUsersWithPhone(userIds)).filter(u => !!u.phone);
+        if (!userIds.length) {
+            console.warn(`Alarme após espera sem utilizadores associados ao device ${deviceId}.`);
+            return;
+        }
+        await notifyAlarm({ deviceId, query, type: 'created', targets, userIds });
+    } catch (err) {
+        console.error('Erro ao enviar alarme após espera:', err.response?.data || err.message);
+    }
+}
+
+// Trata os sensores com espera. Devolve o estado quando não há nada a enviar já,
+// ou null para o pedido seguir o fluxo normal.
+function applyHold(deviceId, query) {
+    const type = query.type || 'created';
+    if (query.gerador || !['created', 'updated', 'cleared'].includes(type)) return null;
+
+    // variavelName vem em todos os tipos de alarme, incluindo cleared.
+    const key = `${deviceId}|${query.variavelName || ''}`;
+
+    if (isHeld(key)) {
+        if (type !== 'cleared') return 'em_espera';
+        release(key);
+        return 'cancelado';
+    }
+    if (type === 'created' && SENSORES_COM_ESPERA.includes(query.variavel)) {
+        hold(key, ESPERA_ALARME_MS, () => notifyHeldAlarm(deviceId, query));
+        return 'em_espera';
+    }
+    return null;
+}
 
 //sensores criticos -> envia sms para os utilizadores associados à unidade do device e faz chamada para os utilizadores que estiverem configurados para receber chamada
 
 router.get('/:deviceId', async (req, res) => {
     const { deviceId } = req.params;
+
+    const espera = applyHold(deviceId, req.query);
+    if (espera) {
+        return res.json({ success: true, deviceId, espera });
+    }
 
     try {
         const userIds = await getUsersForDevice(deviceId);
@@ -32,7 +136,6 @@ router.get('/:deviceId', async (req, res) => {
         }
 
         const unidadeName = req.query.unidadeName || '';
-        const variavelName = req.query.variavelName || '';
         let results = [];
         let piqueteActive = false;
 
@@ -126,61 +229,9 @@ router.get('/:deviceId', async (req, res) => {
             }
 
         } else {
-            const alarmTipo = req.query.alarmTipo || '';
-            const valorAlarm = req.query.valorAlarm || '';
-            const valorAlarmVariavel = req.query.valorAlarmVariavel || '';
-            const unidadeVariavel = req.query.unidadeVariavel || '';
-            const decimalsVariavel = req.query.decimalsVariavel || 2;
-            const variavel = req.query.variavel || '';
-
-            let indicacaoValor = '';
-            if (alarmTipo !== 'boolean') {
-                const num = Number(valorAlarmVariavel);
-                indicacaoValor = !isNaN(num)
-                    ? `= ${num.toFixed(decimalsVariavel)} ${unidadeVariavel} `
-                    : `= ${valorAlarmVariavel} ${unidadeVariavel} `;
-            }
-
-            let message = `Mensagem automática para o device ${deviceId}`;
-            switch (type) {
-                case 'created':
-                    message = `${unidadeName}: Alarme Acionado - ${variavelName} ${indicacaoValor}(${valorAlarm})`;
-                    break;
-                case 'updated':
-                    message = `Alarme Atualizado: ${variavelName} na unidade ${unidadeName}.`;
-                    break;
-                case 'cleared':
-                    message = `${unidadeName}: Alarme Corrigido - ${variavelName} ${indicacaoValor}`;
-                    break;
-            }
-
-            const alarme = await addPiqueteTargets(targets, userIds);
+            const alarme = await notifyAlarm({ deviceId, query: req.query, type, targets, userIds });
+            results = alarme.results;
             piqueteActive = alarme.piquete;
-
-            results = await dispatchSms(alarme.targets, message);
-
-            const tbSubject = type === 'created' ? 'Alarme Acionado'
-                : type === 'updated' ? 'Alarme Atualizado'
-                : 'Alarme Corrigido';
-            try {
-                await sendTbNotification(alarme.userIds, tbSubject, message);
-            } catch (e) {
-                console.error('Erro ao enviar notificação TB:', e.response?.data || e.message);
-            }
-
-            if (SENSORES_CRITICOS.includes(variavel) && type === 'created') {
-                // Get users to Call from call queue asset
-                const callQueueUserIds = await getCallQueueUserIds();
-                const callQueueUsers = await fetchUsersWithPhone(callQueueUserIds);
-                const callTargets = callQueueUsers.filter(u => u.phone);
-                
-                const phonesToCall = callTargets.map(u => u.phone);
-                if (phonesToCall.length) {
-                    const callMessage = `Alarme Crítico: ${variavelName} na unidade ${unidadeName}.`;
-                    await dispatchCall(phonesToCall, callMessage, 'loop');
-                    logCall({ phone: phonesToCall.join(', '), message: callMessage })
-                }
-            }
         }
 
         return res.json({
