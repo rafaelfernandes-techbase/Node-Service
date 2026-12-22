@@ -56,6 +56,8 @@ TB_USER / TB_PASS       # ThingsBoard login credentials
 SMS_API_URL             # sms.to gateway endpoint (https://api.sms.to/sms/send)
 SMS_API_KEY             # sms.to API key (Bearer token)
 SMS_API_SENDER_ID       # SMS sender name/ID
+SENSORES_COM_ESPERA     # Optional. Comma-separated `variavel` values that only notify if still in alarm after the wait
+ESPERA_ALARME_SEGUNDOS  # Optional. Wait in seconds (default 60)
 ```
 
 ## Run Commands
@@ -72,7 +74,7 @@ systemctl start node_service
 systemctl enable node_service   # auto-start on boot
 ```
 
-No test suite is configured (`npm test` returns exit code 1).
+Tests: `npm test` (Node's built-in runner, external services stubbed).
 
 ## API Endpoint
 

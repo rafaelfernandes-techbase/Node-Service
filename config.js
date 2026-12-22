@@ -18,6 +18,10 @@ const PIQUETE_ASSET_ID = process.env.PIQUETE_ASSET_ID;
 const CALL_QUEUE_ASSET_ID = process.env.CALL_QUEUE_ASSET_ID;
 const SENSORES_CRITICOS = process.env.SENSORES_CRITICOS ? process.env.SENSORES_CRITICOS.split(',').map(s => s.trim()) : [];
 
+// Sensores que só avisam se o alarme continuar ativo após ESPERA_ALARME_SEGUNDOS (60 por omissão)
+const SENSORES_COM_ESPERA = (process.env.SENSORES_COM_ESPERA || '').split(',').map(s => s.trim()).filter(Boolean);
+const ESPERA_ALARME_MS = (Number(process.env.ESPERA_ALARME_SEGUNDOS) || 60) * 1000;
+
 const tbAxios = axios.create({
     baseURL: TB_URL,
     httpsAgent: new https.Agent({
@@ -38,5 +42,7 @@ module.exports = {
     PIQUETE_ASSET_ID,
     CALL_QUEUE_ASSET_ID,
     SENSORES_CRITICOS,
+    SENSORES_COM_ESPERA,
+    ESPERA_ALARME_MS,
     tbAxios,
 };
